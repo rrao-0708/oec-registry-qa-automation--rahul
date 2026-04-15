@@ -1,0 +1,137 @@
+image: node:18
+
+definitions:
+  caches:
+    npm: ~/.npm
+    playwright: ~/.cache/ms-playwright
+    sonar: ~/.sonar
+
+  steps:
+    # Step: Install Dependencies
+    - step: &install-dependencies
+        name: Install Dependencies
+        size: 2x
+        caches:
+          - npm
+          - playwright
+        script:
+          - apt-get update
+          - npx playwright install-deps chromium
+          - npm ci
+          - npx playwright install chromium
+        artifacts:
+          - node_modules/**
+          - .cache/**
+
+    # Step: SonarCloud Code Analysis
+    - step: &sonarcloud-analysis
+        name: SonarCloud Code Analysis
+        size: 2x
+        caches:
+          - npm
+          - sonar
+        script:
+          - pipe: sonarsource/sonarcloud-scan:4.0.0
+            variables:
+              SONAR_TOKEN: $SONAR_TOKEN
+              SONAR_PROJECT_KEY: $SONAR_PROJECT_KEY
+              SONAR_EXCLUSIONS: '**/node_modules/**,**/dist/**,**/playwright-report/**,**/test-results/**,**/*.spec.ts'
+              SONAR_TEST_EXCLUSIONS: '**/node_modules/**,**/dist/**'
+              SONAR_TEST_INCLUSIONS: '**/*.spec.ts'
+
+    # Step: Run Smoke Tests (DEV Environment)
+    - step: &run-smoke-tests-dev
+        name: Run Smoke Tests - DEV Environment
+        size: 2x
+        caches:
+          - npm
+          - playwright
+        script:
+          - |
+            # Install system dependencies for Chromium
+            apt-get update
+            npx playwright install-deps chromium
+            # Ensure Playwright browsers are installed (chromium only)
+            npx playwright install chromium
+            export ENV=DEV
+            export BASE_URL=${BASE_URL_DEV:-https://development.new.oecregistry.org}
+            npm run test:smoke
+            # Verify report was generated
+            echo "=== Checking for test artifacts ==="
+            if [ -d "playwright-report" ]; then
+              echo "✓ playwright-report directory exists"
+              ls -la playwright-report/ | head -10
+              echo "Report files count: $(find playwright-report -type f | wc -l)"
+            else
+              echo "✗ playwright-report directory NOT found"
+            fi
+            if [ -d "test-results" ]; then
+              echo "✓ test-results directory exists"
+              ls -la test-results/ | head -10
+            else
+              echo "✗ test-results directory NOT found"
+            fi
+            echo "=== Artifact check complete ==="
+            # Ensure artifacts are in the workspace root for Bitbucket to collect them
+            pwd
+            echo "Displaying thec urrent directory contents: "
+            ls -la
+        after-script:
+          - |
+            # Send Slack notification on failure (after-script runs even if script fails)
+            if [ "$BITBUCKET_EXIT_CODE" -ne 0 ] && [ -n "$SLACK_WEBHOOK_URL" ]; then
+              echo "Sending Slack failure notification..."
+              payload=$(cat <<EOF
+            {
+              "username": "OEC: Bitbucket Pipeline Bot",
+              "icon_emoji": ":robot_face:",
+              "text": "❌ OEC Registry QA pipeline *FAILED* for \`$BITBUCKET_REPO_FULL_NAME\` on branch \`$BITBUCKET_BRANCH\`.\nCommit: \`$BITBUCKET_COMMIT\`\nBuild: \`$BITBUCKET_BUILD_NUMBER\`"
+            }
+            EOF
+              )
+              curl -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+            else
+              echo "No Slack failure notification sent (either pipeline succeeded or SLACK_WEBHOOK_URL not set)."
+            fi
+        artifacts:
+          - playwright-report/**
+          - test-results/**
+        env:
+          ENV: DEV
+          BASE_URL: $BASE_URL_DEV
+          API_BASE_URL: $API_BASE_URL_DEV
+
+    # Step: Notify Slack on successful pipeline
+    - step: &notify-slack-success
+        name: Notify Slack - Success
+        script:
+          - |
+            if [ -n "$SLACK_WEBHOOK_URL" ]; then
+              echo "Sending Slack success notification..."
+              payload=$(cat <<EOF
+            {
+              "username": "OEC: Bitbucket Pipeline Bot",
+              "icon_emoji": ":robot_face:",
+              "text": "✅ OEC Registry QA pipeline *SUCCEEDED* for \`$BITBUCKET_REPO_FULL_NAME\` on branch \`$BITBUCKET_BRANCH\`.\nCommit: \`$BITBUCKET_COMMIT\`\nBuild: \`$BITBUCKET_BUILD_NUMBER\`"
+            }
+            EOF
+              )
+              curl -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+            else
+              echo "No Slack success notification sent (SLACK_WEBHOOK_URL not set)."
+            fi
+
+pipelines:
+  # Default pipeline - runs on all commits
+  default:
+    - step: *install-dependencies
+    - step: *run-smoke-tests-dev
+    - step: *notify-slack-success
+
+  # Pull requests - Run SonarCloud analysis and smoke tests
+  pull-requests:
+    '**':
+      - step: *install-dependencies
+      - step: *sonarcloud-analysis
+      - step: *run-smoke-tests-dev
+      - step: *notify-slack-success
